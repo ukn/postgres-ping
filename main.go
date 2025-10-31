@@ -1,13 +1,17 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"strconv"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/config"
+	"github.com/aws/aws-sdk-go-v2/feature/rds/auth"
 	_ "github.com/lib/pq"
 )
 
@@ -68,9 +72,55 @@ func main() {
 		}
 	}
 
-	// connection string
-	connStr := "postgres://" + user + ":" + pass + "@" + host + ":" + dbPort + "/" + dbName + "?sslmode=" + sslMode + "&connect_timeout=" + connectTimeout
-	log.Println("Connection string:", "postgres://"+user+":***@"+host+"/"+dbName+"?sslmode="+sslMode+"&connect_timeout="+connectTimeout)
+	// Check if IAM authentication is enabled
+	useIAM := false
+	if _, exists := os.LookupEnv("use_iam"); exists {
+		useIAM, err = strconv.ParseBool(os.Getenv("use_iam"))
+		if err != nil {
+			log.Fatalln("use_iam variable has to be set to true, false, 1 or 0.\nError:", err)
+		}
+	}
+
+	var connStr string
+
+	if useIAM {
+		// IAM authentication mode
+		region := os.Getenv("aws_region")
+		if region == "" {
+			log.Fatalln("aws_region environment variable must be set when use_iam is enabled")
+		}
+
+		if pass != "" {
+			log.Println("Warning: pass variable is ignored when using IAM authentication")
+		}
+
+		// Build AWS SDK config
+		cfg, err := config.LoadDefaultConfig(context.TODO(), config.WithRegion(region))
+		if err != nil {
+			log.Fatalln("Failed to load AWS config:", err)
+		}
+
+		// Build endpoint
+		dbEndpoint := fmt.Sprintf("%s:%s", host, dbPort)
+
+		// Generate IAM authentication token
+		authToken, err := auth.BuildAuthToken(
+			context.TODO(), dbEndpoint, region, user, cfg.Credentials)
+		if err != nil {
+			log.Fatalln("Failed to create authentication token:", err)
+		}
+
+		// Use token as password
+		connStr = fmt.Sprintf("postgres://%s:%s@%s/%s?sslmode=%s&connect_timeout=%s",
+			user, authToken, dbEndpoint, dbName, sslMode, connectTimeout)
+
+		log.Println("Connection string:", fmt.Sprintf("postgres://%s:***IAM_TOKEN***@%s/%s?sslmode=%s&connect_timeout=%s",
+			user, dbEndpoint, dbName, sslMode, connectTimeout))
+	} else {
+		// Standard password authentication mode
+		connStr = "postgres://" + user + ":" + pass + "@" + host + ":" + dbPort + "/" + dbName + "?sslmode=" + sslMode + "&connect_timeout=" + connectTimeout
+		log.Println("Connection string:", "postgres://"+user+":***@"+host+"/"+dbName+"?sslmode="+sslMode+"&connect_timeout="+connectTimeout)
+	}
 
 	db, err = sql.Open("postgres", connStr)
 	if err != nil {
